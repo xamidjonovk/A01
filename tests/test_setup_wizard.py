@@ -170,6 +170,53 @@ async def test_completed_auth_persists_selected_route_and_requires_model_probe(w
     with pytest.raises(ValueError,match='sinash'):await instance.finish()
 
 
+def fake_claude_login(monkeypatch, tmp_path, install_codes):
+    executable = tmp_path/'hermes'
+    executable.write_text('fixture')
+    monkeypatch.setattr(setup, 'find_hermes', lambda: executable)
+    from personal_agent import hermes_tasks
+    monkeypatch.setattr(hermes_tasks, 'reset_session', lambda: None)
+    launched = []
+    codes = iter(install_codes)
+
+    async def create(*args, **kwargs):
+        launched.append(args[1:])
+        code = next(codes) if args[1:2] == ('pm',) else 0
+        return SimpleNamespace(returncode=code, wait=AsyncMock(return_value=code),
+                               stdout=SimpleNamespace(read=AsyncMock(return_value=b'')))
+    monkeypatch.setattr(setup.asyncio, 'create_subprocess_exec', create)
+    return launched
+
+
+@pytest.mark.asyncio
+async def test_claude_login_installs_hermes_anthropic_extra(wizard, monkeypatch, tmp_path):
+    instance, _, _ = wizard
+    instance.configure = AsyncMock()
+    launched = fake_claude_login(monkeypatch, tmp_path, [1, 0])
+
+    await instance.start_auth('anthropic', 'claude-opus-5', True)
+    await instance.auth_task
+
+    installs = [args for args in launched if args[:1] == ('pm',)]
+    assert installs == [('pm', 'install', '--extra', 'anthropic')] * 2
+    assert instance.auth['phase'] == 'connected' and setup.CONFIG['ai_connected']
+
+
+@pytest.mark.asyncio
+async def test_claude_login_reports_missing_anthropic_runtime(wizard, monkeypatch, tmp_path):
+    instance, _, _ = wizard
+    instance.configure = AsyncMock()
+    launched = fake_claude_login(monkeypatch, tmp_path, [1, 1, 1])
+    errors = []
+
+    await instance.start_auth('anthropic', 'claude-opus-5', True, on_config_error=errors.append)
+    await instance.auth_task
+
+    assert sum(args[:1] == ('pm',) for args in launched) == setup.HERMES_EXTRA_ATTEMPTS
+    assert instance.auth['phase'] == 'error' and 'Claude' in instance.auth['message']
+    assert len(errors) == 1 and not setup.CONFIG.get('ai_connected')
+
+
 async def test_desktop_login_recovers_from_config_write_error(wizard, monkeypatch, tmp_path):
     from personal_agent import hermes_tasks
     from personal_agent.desktop_setup import DesktopSetup
