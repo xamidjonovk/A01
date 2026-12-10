@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from filelock import FileLock
 
-from personal_agent import setup_bot, telegram_desktop
+from personal_agent import __version__, setup_bot, telegram_desktop
 from personal_agent.desktop_wake import ClapGate, is_farewell, is_wake_phrase
 
 
@@ -77,7 +77,7 @@ def test_automatic_telegram_start_retries_saved_session_without_stopping_vps(tmp
 
 
 @pytest.mark.parametrize(('running_version', 'active', 'restarted'), [
-    (None, False, True), ('0.12.26', False, True), ('0.12.27', False, False), ('0.12.25', True, False),
+    (None, False, True), ('0.12.26', False, True), (__version__, False, False), ('0.12.25', True, False),
 ])
 def test_desktop_restarts_only_an_idle_old_telegram_service(tmp_path, running_version, active, restarted):
     from personal_agent.desktop_app import DesktopApi

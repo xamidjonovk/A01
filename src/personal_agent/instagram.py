@@ -19,9 +19,10 @@ CONNECTION = STATE / 'instagram-account.json'
 
 
 class InstagramError(ValueError):
-    def __init__(self, message, *, uncertain=False):
+    def __init__(self, message, *, uncertain=False, account_lookup_unavailable=False):
         super().__init__(message)
         self.uncertain = uncertain
+        self.account_lookup_unavailable = account_lookup_unavailable
 
 
 def identifier(value):
@@ -71,7 +72,7 @@ class Instagram:
         self.login = login or record.get('login', 'instagram')
         if self.login not in HOSTS:
             raise ValueError('Meta ulanish usulini tanlang.')
-        self.account = account or record.get('account', '')
+        self.account = identifier(account) if account is not None else record.get('account', '')
         self.token = token or configured_secret('INSTAGRAM_ACCESS_TOKEN')
         if not self.token:
             raise InstagramError('Sozlamalar → Ulanishlar → Instagram bo‘limida professional hisob tokenini saqlang.')
@@ -99,23 +100,27 @@ class Instagram:
                     payload = await response.json(content_type=None)
                     if response.status < 300 and isinstance(payload, dict) and not payload.get('error'):
                         return payload
-                    error = payload.get('error', {}) if isinstance(payload, dict) else {}
-                    if isinstance(error, dict) and error.get('reason') == 'instagram_messages_access':
+                    error = payload.get('error') if isinstance(payload, dict) else None
+                    error = error if isinstance(error, dict) else {}
+                    if error.get('reason') == 'instagram_messages_access':
                         raise InstagramError('Instagram DM uchun Meta ruxsat bermadi. Xabarlarga kirishga ruxsat bering va A01’da hisobni qayta ulang.')
-                    if isinstance(error, dict) and error.get('reason') == 'instagram_messages_window':
+                    if error.get('reason') == 'instagram_messages_window':
                         raise InstagramError('Meta bu suhbatga hozir javob yuborishga ruxsat bermadi. Javob berish vaqti o‘tgan bo‘lishi mumkin.')
-                    if isinstance(error, dict) and error.get('reason') == 'schedule_conflict':
+                    if error.get('reason') == 'schedule_conflict':
                         raise InstagramError('Nashr topilmadi yoki allaqachon bajarilmoqda. Jadval holatini tekshiring.')
-                    if isinstance(error, dict) and error.get('reason') == 'schedule_time':
+                    if error.get('reason') == 'schedule_time':
                         raise InstagramError('Nashr vaqtini hozir va keyingi 30 kun orasida belgilang.')
                     if error.get('code') == 190 or response.status == 401:
                         raise InstagramError('Instagram tokeni yaroqsiz yoki muddati tugagan. Hisobni qayta ulang.')
                     if response.status == 429 or error.get('code') in (4, 17, 32, 613):
                         raise InstagramError('Meta so‘rovlar limitiga yetildi. Keyinroq urinib ko‘ring.')
                     if error.get('code') in (10, 200, 294) or response.status == 403:
-                        raise InstagramError('Meta bu amal uchun ruxsat bermadi. Ilova va token ruxsatlarini tekshiring.')
+                        raise InstagramError('Meta bu amal uchun ruxsat bermadi. Ilova va token ruxsatlarini tekshiring.',
+                                             uncertain=response.status >= 500,
+                                             account_lookup_unavailable=response.status < 500)
                     raise InstagramError('Meta so‘rovni rad etdi. Media, hisob va ruxsatlarni tekshiring.',
-                                         uncertain=response.status >= 500)
+                                         uncertain=response.status >= 500,
+                                         account_lookup_unavailable=response.status < 500 and error.get('code') == 100)
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
             if isinstance(exc, InstagramError):
                 raise
@@ -127,12 +132,11 @@ class Instagram:
         if self.login == 'unified':
             profile = await self.request(identifier(self.account), params={'fields': PROFILE})
         elif self.login == 'facebook':
-            page = await self.request('me', params={'fields': 'instagram_business_account{id,' + PROFILE[3:] + '}'})
-            profile = page.get('instagram_business_account') or {}
+            profile = await self.facebook_profile()
         else:
             profile = await self.request('me', params={'fields': PROFILE + ',user_id'})
         if not profile.get('id') and not profile.get('user_id'):
-            raise InstagramError('Professional profil topilmadi. Instagram Login uchun Creator/Business hisob, Facebook Login uchun shu hisobga bog‘langan sahifaning Page tokeni kerak.')
+            raise InstagramError('Professional profil topilmadi. Instagram hisobingiz Creator yoki Business turida bo‘lishi kerak.')
         owner = identifier(profile.get('user_id') or profile.get('id'))
         if self.account and owner != self.account:
             raise InstagramError('Instagram hisobi o‘zgargan. Ulanishni qayta tasdiqlang.')
@@ -157,6 +161,51 @@ class Instagram:
                 save_secret('INSTAGRAM_ACCESS_TOKEN', token)
                 private_json(CONNECTION, dict(record, expires_at=time.time() + result['expires_in']))
                 self.token = token
+
+    async def facebook_profile(self):
+        try:
+            result = await self.request('me', params={'fields': f'instagram_business_account{{{PROFILE}}}'})
+        except InstagramError as exc:
+            if not exc.account_lookup_unavailable:
+                raise
+        else:
+            if profile := result.get('instagram_business_account'):
+                return profile
+
+        # System-user tokens can access assigned Instagram accounts even though /me is not a Page.
+        account = self.account or await self.facebook_account()
+        return await self.request(account, params={'fields': PROFILE})
+
+    async def facebook_account(self):
+        choose_id = 'Ulamoqchi bo‘lgan professional Instagram hisob ID’sini kiriting.'
+        for path, fields in (('me/assigned_instagram_accounts', 'id'),
+                             ('me/accounts', 'instagram_business_account{id}')):
+            params = {'fields': fields}
+            accounts, cursors = set(), set()
+            while True:
+                try:
+                    result = await self.request(path, params=params)
+                except InstagramError as exc:
+                    if not exc.account_lookup_unavailable or cursors:
+                        raise
+                    break
+                rows = result.get('data') or []
+                if path == 'me/accounts':
+                    rows = [row.get('instagram_business_account') or {} for row in rows]
+                accounts.update(identifier(row['id']) for row in rows if row.get('id'))
+                if len(accounts) > 1:
+                    raise InstagramError(f'Bir nechta Instagram hisobi topildi. {choose_id}')
+                paging = result.get('paging') or {}
+                if not paging.get('next'):
+                    if accounts:
+                        return accounts.pop()
+                    break
+                cursor = (paging.get('cursors') or {}).get('after')
+                if not cursor or cursor in cursors:
+                    raise InstagramError(f'Instagram hisoblari ro‘yxatini tekshirib bo‘lmadi. {choose_id}')
+                cursors.add(cursor)
+                params = {'fields': fields, 'after': cursor}
+        raise InstagramError(f'Professional profil topilmadi. {choose_id}')
 
     async def posts(self, account, cursor=None, limit=25):
         result = await self.request(f'{identifier(account)}/media', params={

@@ -336,7 +336,11 @@ class Studio:
                     key = args.get('key', '').strip()
                     if not key:
                         raise ValueError('Meta tokenini kiriting.')
-                    result = await profile_snapshot(key, args.get('login'))
+                    login_method = args.get('login')
+                    account = args.get('account') if login_method == 'facebook' else None
+                    if isinstance(account, str):
+                        account = account.strip() or None
+                    result = await profile_snapshot(key, login_method, account=account)
                 if self.state.get('draft') and self.state['draft'].get('owner') != result['id']:
                     self.state.pop('draft')
                     self.save()

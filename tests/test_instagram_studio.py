@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, Mock, call
 
 import pytest
 
@@ -109,6 +109,96 @@ async def test_one_linked_account_and_owned_media_scope(studio):
     assert client.hide.await_count == 0
     await studio.handle('hide', {'media': '555', 'comment': '111', 'hidden': True})
     client.hide.assert_awaited_once_with('111', True)
+
+
+@pytest.fixture
+def graph(monkeypatch):
+    def mock(*responses):
+        session = MagicMock()
+        session.__aenter__.return_value = session
+        session.request.return_value = request = MagicMock()
+        request.__aenter__.side_effect = [Mock(status=status, json=AsyncMock(return_value=payload))
+                                         for status, payload in responses]
+        monkeypatch.setattr(instagram.aiohttp, 'ClientSession', Mock(return_value=session))
+        return session.request
+
+    return mock
+
+
+async def test_facebook_system_user_token_finds_assigned_account(graph):
+    account = '17841400000000001'
+    request = graph((400, {'error': {'code': 100}}), (200, {'data': [{'id': account}]}),
+                    (200, {'id': account, 'username': 'company'}))
+    assert (await instagram.Instagram('token', 'facebook').identity())['id'] == account
+    assert [entry.args[1].split('/v25.0/')[-1] for entry in request.call_args_list] == [
+        'me', 'me/assigned_instagram_accounts', account]
+    assert all(entry.kwargs['headers'] == {'Authorization': 'Bearer token'} for entry in request.call_args_list)
+
+
+async def test_facebook_page_token_still_uses_linked_profile(graph):
+    profile = {'id': '42', 'username': 'company'}
+    request = graph((200, {'instagram_business_account': profile}))
+    assert await instagram.Instagram('token', 'facebook').identity() == profile
+    assert request.call_count == 1
+
+
+async def test_facebook_discovery_can_fall_back_to_managed_pages(graph):
+    request = graph((200, {}), (403, {'error': {'code': 200}}),
+                    (200, {'data': [{}, {'instagram_business_account': {'id': '42'}}]}),
+                    (200, {'id': '42', 'username': 'company'}))
+    assert (await instagram.Instagram('token', 'facebook').identity())['id'] == '42'
+    assert request.call_args_list[2].args[1].endswith('/me/accounts')
+
+
+async def test_facebook_discovery_requires_choice_when_another_account_is_on_next_page(monkeypatch):
+    request = AsyncMock(side_effect=[{}, {'data': [{'id': '42'}],
+        'paging': {'next': 'https://graph.facebook.com/next', 'cursors': {'after': 'cursor'}}},
+        {'data': [{'id': '43'}]}])
+    monkeypatch.setattr(instagram.Instagram, 'request', request)
+    with pytest.raises(instagram.InstagramError, match='Bir nechta Instagram hisobi.*ID'):
+        await instagram.Instagram('token', 'facebook').identity()
+    assert request.await_args == call('me/assigned_instagram_accounts', params={'fields': 'id', 'after': 'cursor'})
+    assert request.await_count == 3
+
+
+async def test_facebook_connect_and_refresh_use_explicit_account(studio, monkeypatch, tmp_path, graph):
+    path = tmp_path / 'instagram-account.json'
+    monkeypatch.setattr(instagram, 'CONNECTION', path)
+    save_secret = Mock()
+    monkeypatch.setattr(instagram, 'save_secret', save_secret)
+    monkeypatch.setattr(instagram, 'configured_secret', lambda name: 'token')
+    profile = {'id': '42', 'username': 'company'}
+    request = graph((400, {'error': {'code': 100}}), (200, profile), (200, {'data': []}),
+                    (400, {'error': {'code': 100}}), (200, profile))
+    result = await studio.handle('connect', {'key': 'token', 'login': 'facebook', 'account': ' 42 '})
+    assert result == {**profile, 'recent_posts': [], 'login': 'facebook'}
+    assert instagram.connection() == {'login': 'facebook', 'account': '42'}
+    assert await instagram.Instagram().identity() == profile
+    save_secret.assert_called_once_with('INSTAGRAM_ACCESS_TOKEN', 'token')
+    assert request.call_count == 5
+
+
+async def test_facebook_new_token_does_not_reuse_stored_account(studio, monkeypatch, tmp_path, graph):
+    path = tmp_path / 'instagram-account.json'
+    monkeypatch.setattr(instagram, 'CONNECTION', path)
+    instagram.private_json(path, {'login': 'facebook', 'account': '42'})
+    save_secret = Mock()
+    monkeypatch.setattr(instagram, 'save_secret', save_secret)
+    request = graph((200, {}), (200, {'data': []}), (200, {'data': []}))
+    with pytest.raises(instagram.InstagramError, match='Professional profil.*ID'):
+        await studio.handle('connect', {'key': 'new-token', 'login': 'facebook'})
+    assert instagram.connection()['account'] == '42'
+    assert request.call_args.args[1].endswith('/me/accounts')
+    save_secret.assert_not_called()
+
+
+@pytest.mark.parametrize(('status', 'code', 'message'), [(401, 190, 'yaroqsiz'), (429, 4, 'limitiga'),
+                                                       (503, 100, 'Meta so‘rovni rad etdi')])
+async def test_facebook_discovery_preserves_token_rate_and_server_errors(graph, status, code, message):
+    request = graph((400, {'error': {'code': 100}}), (status, {'error': {'code': code}}))
+    with pytest.raises(instagram.InstagramError, match=message):
+        await instagram.Instagram('token', 'facebook').identity()
+    assert request.call_count == 2
 
 
 @pytest.mark.parametrize('url', ['file:///tmp/post.jpg', 'https://localhost/a.jpg', 'https://127.0.0.1/a.jpg',

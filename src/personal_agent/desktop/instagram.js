@@ -36,9 +36,15 @@ const instagramStudio = (() => {
           <details><summary>Tayyor Meta tokeni bilan ulash</summary>
             <label>Token turi ${select('login', {
               instagram: 'Instagram tokeni',
-              facebook: 'Instagram profiliga bog‘langan Facebook Page tokeni',
+              facebook: 'Facebook Login (Page yoki tizim foydalanuvchisi tokeni)',
             })}</label>
             <label>Meta tokeni <input name="token" type="password" autocomplete="off"></label>
+            <div data-ig-facebook-account hidden>
+              <label>Instagram hisob ID’si (ixtiyoriy)
+                <input name="account" inputmode="numeric" maxlength="32" autocomplete="off">
+                <small>Hisob avtomatik topilmasa yoki bir nechta hisob chiqsa, Meta’dagi professional Instagram hisob ID’sini kiriting.</small>
+              </label>
+            </div>
             ${button('Ulanishni tekshirish va saqlash', 'connect')}
           </details>
         </details>
@@ -140,6 +146,10 @@ const instagramStudio = (() => {
     const loginButton = find('[data-ig-action=login]');
     const cancelButton = find('[data-ig-action=login-cancel]');
     const reconnectButton = find('[data-ig-action=reconnect]');
+    const syncAccountField = () => {
+      find('[data-ig-facebook-account]').hidden = value('login') !== 'facebook';
+    };
+    input('login').addEventListener('change', syncAccountField);
     loginPanel.hidden = connected;
     find('[data-ig-disconnect]').hidden = !connected;
     const changeTab = name => {
@@ -177,6 +187,7 @@ const instagramStudio = (() => {
       find('[data-ig-profile-actions]').hidden = false;
       find('[data-ig-disconnect]').hidden = false;
       input('login').value = result.login === 'facebook' ? 'facebook' : 'instagram';
+      syncAccountField();
       postCursor = result.posts.next;
       posts = more ? [...posts, ...result.posts.items.filter(row => !posts.some(old => old.id === row.id))] : result.posts.items;
       counts('[data-ig-profile]', Object.keys(names).filter(key => key.endsWith('_count') &&
@@ -278,12 +289,13 @@ const instagramStudio = (() => {
             status('Brauzerda hisobingizni tanlang va ruxsat bering. A01 ulanishni kutyapti.');
           }
           const result = await api(action, action === 'login' ? {switch_account: Boolean(profile)} :
-            {key:value('token'), login:value('login')});
+            {key:value('token'), login:value('login'), ...(value('login') === 'facebook' && {account:value('account')})});
           if (result.cancelled) {
             status('Instagram ulanishi bekor qilindi.');
             return;
           }
           input('token').value = '';
+          input('account').value = '';
           comments = []; commentCursor = null; displayComments();
           find('[data-ig-insights]').replaceChildren();
           await loadProfile();

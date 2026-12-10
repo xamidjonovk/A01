@@ -121,14 +121,16 @@ def check(browser, platform):
         elif action == 'setup-google-cancel':
             state['google'] = {}
         elif action == 'setup-instagram-connect':
-            assert data['login'] == 'instagram' and data['key'] == 'fixture-token'
+            assert data == {'environment': 'local', 'login': 'facebook', 'key': 'fixture-token', 'account': '42'}
             state['instagram'] = True
+            state['instagram_login'] = 'facebook'
         elif action == 'setup-instagram-login':
             assert not data['switch_account']
             state['instagram'] = True
         elif action == 'setup-instagram-profile':
             result = {'profile': {'username': 'fixture_brand', 'followers_count': 240},
-                      'posts': {'items': [{'id': '123', 'caption': 'Sinov posti'}]}, 'login': 'instagram'}
+                      'posts': {'items': [{'id': '123', 'caption': 'Sinov posti'}]},
+                      'login': state.get('instagram_login', 'instagram')}
         elif action == 'setup-instagram-prepare':
             assert data['url'] == 'https://example.com/photo.jpg'
             result = {'username':'fixture_brand', 'container':'987', 'kind':'photo', 'caption': data['caption'],
@@ -397,6 +399,17 @@ def check(browser, platform):
     dialog.get_by_text('@fixture_brand', exact=True).wait_for()
     assert 'setup-instagram-login' in events
     assert not dialog.get_by_role('button',name='Instagram orqali kirish').is_visible()
+    dialog.get_by_role('button', name='Qayta ulash').click()
+    dialog.get_by_text('Ulanish bo‘yicha yordam', exact=True).click()
+    dialog.get_by_text('Tayyor Meta tokeni bilan ulash', exact=True).click()
+    account = dialog.get_by_label('Instagram hisob ID’si (ixtiyoriy)')
+    assert not account.is_visible()
+    dialog.get_by_label('Token turi').select_option('facebook')
+    account.fill('42')
+    dialog.get_by_label('Meta tokeni').fill('fixture-token')
+    dialog.get_by_role('button', name='Ulanishni tekshirish va saqlash').click()
+    dialog.get_by_text('Instagram hisobi ulandi.', exact=True).wait_for()
+    assert 'setup-instagram-connect' in events and account.input_value() == ''
     dialog.get_by_role('button',name='Nashr',exact=True).click()
     dialog.get_by_label('Media havolasi').fill('https://example.com/photo.jpg')
     dialog.get_by_label('Post yoki Reel matni').fill('Tasdiqlanadigan matn')
