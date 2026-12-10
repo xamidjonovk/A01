@@ -14,6 +14,10 @@ from .voice_common import (APP_HOME, STATE, CONFIG, TelegramSetupError, credenti
                            hermes_environment, save_config, telegram_api_credentials)
 
 PROVIDERS = {'openai-codex', 'anthropic'}
+# Hermes installs the Claude SDK lazily on the first reply; install it during login instead.
+HERMES_PROVIDER_EXTRAS = {'anthropic': 'anthropic'}
+HERMES_EXTRA_ATTEMPTS = 3
+HERMES_EXTRA_TIMEOUT = 30*60
 AUTH_HOSTS = {'auth.openai.com', 'claude.ai', 'console.anthropic.com', 'platform.claude.com'}
 
 
@@ -108,6 +112,27 @@ class SetupWizard:
             pass
         raise HermesConfigurationError('Hermes profiliga sozlamalar yozilmadi. Qayta urinib ko‘ring.')
 
+    async def install_provider_runtime(self, provider: str) -> None:
+        """Install the provider's Hermes extra; a sync can fail on a transient Windows file lock."""
+        extra = HERMES_PROVIDER_EXTRAS.get(provider)
+        if not extra:
+            return
+        for _ in range(HERMES_EXTRA_ATTEMPTS):
+            try:
+                proc = await asyncio.create_subprocess_exec(str(find_hermes()), 'pm', 'install', '--extra', extra,
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL, env=hermes_environment(),
+                    creationflags=0x08000000 if os.name == 'nt' else 0)
+                try:
+                    if await asyncio.wait_for(proc.wait(), HERMES_EXTRA_TIMEOUT) == 0:
+                        return
+                finally:
+                    await stop_process(proc)
+            except (OSError, TimeoutError):
+                pass
+        raise HermesConfigurationError('Claude uchun Hermes kutubxonasi o‘rnatilmadi. '
+                                       'Internetni tekshirib, «Claude hisobiga kirish»ni qayta bosing.')
+
     async def start_auth(self, provider, model, consent=False, *, open_browser=None, on_config_error=None):
         async with self.lock:
             await self.ensure_stopped()
@@ -166,6 +191,7 @@ class SetupWizard:
                 self.auth.update(phase='error', message=auth_error(output, bool(self.auth['urls'])))
                 return
             self.auth.update(urls=[], code='', message='Hisob tasdiqlandi. Model sozlanmoqda…')
+            await self.install_provider_runtime(provider)
             # A successful CLI OAuth flow stored its own credential. Verify routing config too.
             for key,value in [('model.provider',provider),('model.default',model),('fallback_providers','[]')]:
                 await self.configure(key,value)
